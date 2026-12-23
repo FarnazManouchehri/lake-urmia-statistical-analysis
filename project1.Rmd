@@ -1,0 +1,268 @@
+# Packages
+install.packages("dplyr")
+install.packages("zoo")
+install.packages("ggcorrplot")
+install.packages("psych")
+install.packages("car")
+library(dplyr)
+library(zoo)
+library(ggplot2)
+library(psych)
+library(tidyr)
+library(ggcorrplot)
+library(car)
+library(lmtest)
+
+# Reading data
+agri <- read.csv("Urmia_Agri_Scientific_Final.csv")
+temp <- read.csv("LakeUrmia_Temperature_1981_2025.csv")
+soil <- read.csv("LakeUrmia_SoilMoisture_1984_2025.csv")
+pop_old <- read.csv("UrmiaBasin_Population_1975_2025.csv")
+pop_new <- read.csv("LakeUrmia_Population_2000_2020.csv")
+rain <- read.csv("LakeUrmia_Rainfall_1984_2025.csv")
+area <- read.csv("LakeUrmia_WaterArea_1984_2025.csv")
+dams <- read.csv("urmia_23_dams_dataset_gregorian.csv")
+
+# Population
+pop_old <- pop_old[, c("year", "population")]
+pop_new <- pop_new[, c("year", "population")]
+pop_all <- data.frame(Year = 1984:2025) %>%
+  left_join(pop_old, by = c("Year" = "year")) %>%
+  left_join(pop_new, by = c("Year" = "year"), suffix = c("_old", "_new"))
+
+pop_all$Population <- ifelse(!is.na(pop_all$population_new), 
+                             pop_all$population_new, 
+                             pop_all$population_old)
+pop_all$Population <- na.approx(pop_all$Population, rule = 2)
+pop_all <- pop_all[, c("Year", "Population")]
+
+# Soil annual mean
+soil$Year <- as.numeric(sub(".*/", "", soil$date))
+soil_yr <- soil %>%
+  group_by(Year) %>%
+  summarise(Soil_Mean = mean(soil_moisture, na.rm = TRUE)) %>%
+  filter(Year >= 1984 & Year <= 2025)
+
+# Temperature annual mean
+temp$Year <- as.numeric(sub(".*/", "", temp$date))
+temp_yr <- temp %>%
+  group_by(Year) %>%
+  summarise(Temp_Mean = mean(temp_C, na.rm = TRUE)) %>%
+  filter(Year >= 1984 & Year <= 2025)
+
+# Rain annual total
+rain$Year <- as.numeric(substr(as.character(rain$date), 1, 4))
+rain_yr <- rain %>%
+  group_by(Year) %>%
+  summarise(Rain_Total = sum(precipitation, na.rm = TRUE)) %>%
+  filter(Year >= 1984 & Year <= 2025)
+
+# Dams cumulative
+dams_sum <- dams %>%
+  group_by(Year_Gregorian) %>%
+  summarise(Added_Cap = sum(Capacity_Million_m3, na.rm = TRUE)) %>%
+  rename(Year = Year_Gregorian)
+dams_full <- data.frame(Year = min(dams_sum$Year):2025) %>%
+  left_join(dams_sum, by = "Year") %>%
+  mutate(Added_Cap = ifelse(is.na(Added_Cap), 0, Added_Cap),
+         Cumul_Cap = cumsum(Added_Cap)) %>%
+  filter(Year >= 1984)
+
+# Standardizing Year column
+standardize_year <- function(df){
+  if("year" %in% tolower(names(df))) names(df)[tolower(names(df))=="year"] <- "Year"
+  return(df)
+}
+dfs <- list(area, rain_yr, temp_yr, soil_yr, dams_full, pop_all, agri)
+dfs <- lapply(dfs, standardize_year)
+area <- dfs[[1]]; rain_yr <- dfs[[2]]; temp_yr <- dfs[[3]]
+soil_yr <- dfs[[4]]; dams_full <- dfs[[5]]; pop_all <- dfs[[6]]; agri <- dfs[[7]]
+
+# Combine all data
+lake_df <- data.frame(Year = 1984:2025) %>%
+  left_join(area %>% select(Year, water_m2), by = "Year") %>%
+  left_join(agri %>% select(Year, area_km2), by = "Year") %>%
+  left_join(rain_yr %>% select(Year, Rain_Total), by = "Year") %>%
+  left_join(temp_yr %>% select(Year, Temp_Mean), by = "Year") %>%
+  left_join(soil_yr %>% select(Year, Soil_Mean), by = "Year") %>%
+  left_join(dams_full %>% select(Year, Cumul_Cap), by = "Year") %>%
+  left_join(pop_all %>% select(Year, Population), by = "Year")
+colnames(lake_df) <- c("Year", "Lake_Area", "Agri_Area", "Rainfall", "Temperature", 
+                       "Soil_Moisture", "Dam_Capacity", "Population")
+
+# Fill missing with interpolation + edge mean
+lake_clean <- lake_df %>%
+  mutate(across(-Year, ~na.approx(., na.rm=FALSE)))
+fill_edges <- function(x){
+  if(is.na(x[1])) x[1] <- mean(na.omit(x[1:3]))
+  if(is.na(x[length(x)])) x[length(x)] <- mean(na.omit(x[(length(x)-2):length(x)]))
+  return(x)
+}
+lake_clean <- lake_clean %>% mutate(across(-Year, fill_edges))
+
+
+lake_clean %>%
+  pivot_longer(cols = -Year, names_to = "Variable", values_to = "Value") %>%
+  ggplot(aes(x = Variable, y = Value, fill = Variable)) +
+  geom_boxplot(alpha = 0.7) +
+  facet_wrap(~Variable, scales = "free") +
+  theme_minimal() +
+  scale_fill_manual(values = c(
+    "Agri_Area" = "#b2ffff",      
+    "Lake_Area" = "#7fffd4",      
+    "Rainfall" = "#7fffd4",      
+    "Temperature" = "#b2ffff",      
+    "Soil_Moisture" = "#ffd1dc",     
+    "Dam_Capacity" = "#ffd1dc",   
+    "Population" = "#ffd1dc"        
+  )) +
+  labs(title = "Seeing Outliers")
+  
+# Outlier handling 
+handle_out <- function(x){
+  q <- quantile(x, probs=c(0.10,0.90), na.rm=TRUE)
+  x[x<q[1]] <- q[1]
+  x[x>q[2]] <- q[2]
+  return(x)
+}
+lake_clean <- lake_clean %>% mutate(across(-Year, handle_out))
+
+# EDA  
+summary_stats <- describe(lake_clean %>% select(-Year))
+print(summary_stats)
+
+# Boxplot
+lake_clean %>%
+  pivot_longer(cols = -Year, names_to = "Variable", values_to = "Value") %>%
+  ggplot(aes(x = Variable, y = Value, fill = Variable)) +
+  geom_boxplot(alpha = 0.7) +
+  facet_wrap(~Variable, scales = "free") +
+  theme_minimal() +
+  scale_fill_manual(values = c(
+    "Agri_Area" = "#b2ffff", "Lake_Area" = "#7fffd4",      
+    "Rainfall" = "#7fffd4", "Temperature" = "#b2ffff",      
+    "Soil_Moisture" = "#ffd1dc", "Dam_Capacity" = "#ffd1dc",   
+    "Population" = "#ffd1dc"        
+  )) +
+  labs(title = "Boxplot of the final data")
+
+# Histogram
+lake_clean %>%
+  pivot_longer(cols = -Year, names_to = "Variable", values_to = "Value") %>%
+  ggplot(aes(x = Value, fill = Variable)) + 
+  geom_histogram(bins = 20, color = "white", alpha = 0.8) +  
+  facet_wrap(~Variable, scales = "free") + 
+  theme_minimal() +
+  scale_fill_manual(values = c(
+    "Agri_Area" = "#b2ffff", "Lake_Area" = "#7fffd4", 
+    "Rainfall" = "#7fffd4",      
+    "Temperature" = "#b2ffff", "Soil_Moisture" = "#ffd1dc",     
+    "Dam_Capacity" = "#ffd1dc", "Population" = "#ffd1dc"        
+  )) +
+  labs(
+    title = "Histograms",
+    x = "Value",
+    y = "Frequency"
+  ) +
+  theme(legend.position = "none")  
+
+# Scatter plots
+scatter_data <- lake_clean %>%
+  pivot_longer(cols = c(Agri_Area, Rainfall, Temperature, Dam_Capacity, Population, Soil_Moisture), 
+               names_to = "Predictor", 
+               values_to = "Predictor_Value")
+  
+  ggplot(scatter_data, aes(x = Predictor_Value, y = Lake_Area)) +
+  geom_point(aes(color = Year), alpha = 0.8, size = 1.8) +
+  facet_wrap(~Predictor, scales = "free_x") +
+  theme_bw() +
+  scale_color_gradient(low = "#00008b", high = "#ff1493") + 
+  labs(
+    title = "Scatter plots for variables vs Lake area",
+    x = "Variables",
+    y = "Lake Area",
+    color = "Year"
+  ) +
+  theme(
+    strip.background = element_rect(fill = "gray20"),
+    strip.text = element_text(color = "white", face = "bold")
+  )
+
+
+
+# Confidence interval
+stats <- t.test(lake_clean$Lake_Area, conf.level = 0.95)
+print(paste("Average Lake Area", round(stats$estimate, 2)))
+
+print(paste0("95% CI [", 
+             round(stats$conf.int[1], 2), 
+             ", ", 
+             round(stats$conf.int[2], 2), 
+             "]"))
+
+# Deviding into two groups
+lake_inference <- lake_clean %>%
+  mutate(Period = ifelse(Year < 2000, "Before 2000", "After 2000"))
+
+# t-test for both groups
+t_test_result <- t.test(Lake_Area ~ Period, data = lake_inference)
+print(t_test_result)
+
+# min-max normalization
+normalize <- function(x) (x - min(x)) / (max(x) - min(x))
+cols <- c("Lake_Area","Agri_Area","Rainfall","Temperature","Soil_Moisture","Dam_Capacity","Population")
+lake_norm <- lake_clean
+lake_norm[cols] <- lapply(lake_norm[cols], normalize)
+
+
+# Correlation plot
+cor_mtx <- cor(lake_norm %>% select(-Year))
+ggcorrplot(cor_mtx, 
+           hc.order = TRUE, 
+           lab = TRUE, 
+           title = "Correlation Matrix",
+           colors = c("#A2D5F2", "#FFFFFF", "#FFB7CE"))  
+
+# Simple Linear Regression           
+simple_model <- lm(Lake_Area ~ Dam_Capacity, data = lake_norm)
+summary(simple_model)      
+
+ggplot(lake_norm, aes(x = Dam_Capacity, y = Lake_Area)) +
+  geom_point(color = "#ff1493", size = 2, alpha = 0.6) +
+  geom_smooth(method = "lm", color = "#00008b", se = TRUE) +
+  labs(title = "Simple Linear Regression",
+       subtitle = paste("R-squared:", round(summary(simple_model)$r.squared, 3)),
+       x = "Dam capacity (Normalised)",
+       y = "Lake area (Normalised)") +
+  theme_minimal()
+  
+
+# Multivariate regression
+multi_model <- lm(Lake_Area ~ Agri_Area + Rainfall + Temperature + Soil_Moisture + Dam_Capacity + Population,
+                data = lake_norm)
+summary(multi_model)
+
+best_model <- step(multi_model, direction = "both")
+summary(best_model)
+
+# Residuals Histogram
+res <- residuals(best_model)
+bins <- seq(min(res), max(res), length.out = 16)
+hist(res, breaks = bins, main = "Residuals Histogram", 
+     xlab = "Residuals", col = "#ff1493", border = "white")
+# Q-Q plot
+qqnorm(res)
+qqline(res, col = "#ff1493")
+
+# Homoscedasticity
+plot(fitted(best_model), res,
+     xlab = "Fitted values",
+     ylab = "Residuals",
+     main = "Residuals vs Fitted")
+abline(h = 0, col = "#ff1493")
+
+bptest(best_model)
+
+# VIF
+vif_vals <- vif(best_model)
+print(vif_vals)
